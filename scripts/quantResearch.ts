@@ -1,0 +1,207 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { BUILTIN_WATCHLIST } from '../src/lib/botEngine.ts';
+import {
+  buildHistoricalDaysFromRawMap,
+  runWalkForwardOnDataset,
+  runWalkForwardValidation,
+} from '../src/lib/quantBacktest.ts';
+
+const RESEARCH_CACHE = path.resolve(process.cwd(), 'research', 'nse_5m_60d.json');
+
+async function fetchHistoricalNseDataset(): Promise<
+  Record<
+    string,
+    Array<{
+      date: string;
+      time: string;
+      minutes: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+    }>
+  >
+> {
+  const out: Record<
+    string,
+    Array<{
+      date: string;
+      time: string;
+      minutes: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+    }>
+  > = {};
+
+  for (const sym of BUILTIN_WATCHLIST) {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(`${sym}.NS`)}?interval=5m&range=60d`;
+    const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (!res.ok) {
+      throw new Error(`Failed fetching ${sym}.NS (${res.status})`);
+    }
+    const json = (await res.json()) as {
+      chart?: {
+        result?: Array<{
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              open?: Array<number | null>;
+              high?: Array<number | null>;
+              low?: Array<number | null>;
+              close?: Array<number | null>;
+              volume?: Array<number | null>;
+            }>;
+          };
+        }>;
+      };
+    };
+    const r = json.chart?.result?.[0];
+    const q = r?.indicators?.quote?.[0];
+    if (!r?.timestamp || !q) continue;
+
+    const bars: typeof out[string] = [];
+    for (let i = 0; i < r.timestamp.length; i++) {
+      const o = q.open?.[i];
+      const h = q.high?.[i];
+      const l = q.low?.[i];
+      const c = q.close?.[i];
+      const v = q.volume?.[i];
+      if (o == null || h == null || l == null || c == null || v == null) continue;
+      const istMs = r.timestamp[i] * 1000 + 330 * 60 * 1000;
+      const ist = new Date(istMs);
+      const hh = ist.getUTCHours();
+      const mm = ist.getUTCMinutes();
+      const minutes = hh * 60 + mm;
+      if (minutes < 9 * 60 + 15 || minutes > 15 * 60 + 25) continue;
+      bars.push({
+        date: ist.toISOString().slice(0, 10),
+        time: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+        minutes,
+        open: Number(o.toFixed(2)),
+        high: Number(h.toFixed(2)),
+        low: Number(l.toFixed(2)),
+        close: Number(c.toFixed(2)),
+        volume: Math.round(v),
+      });
+    }
+    out[`${sym}-EQ`] = bars;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+
+  fs.mkdirSync(path.dirname(RESEARCH_CACHE), { recursive: true });
+  fs.writeFileSync(RESEARCH_CACHE, JSON.stringify(out));
+  return out;
+}
+
+async function main() {
+  const forceFetch = process.argv.includes('--fetch');
+  let report;
+
+  if (forceFetch || fs.existsSync(RESEARCH_CACHE)) {
+    const rawMap = forceFetch
+      ? await fetchHistoricalNseDataset()
+      : JSON.parse(fs.readFileSync(RESEARCH_CACHE, 'utf-8'));
+    const days = buildHistoricalDaysFromRawMap(rawMap);
+    console.log(
+      `Loaded ${days.length} real NSE trading sessions (${days[0]?.date} to ${days[days.length - 1]?.date}).`
+    );
+    report = runWalkForwardOnDataset(days, 200_000, 'HISTORICAL_NSE');
+  } else {
+    console.log('No research/nse_5m_60d.json cache found; running synthetic stress suite. Pass --fetch to pull live 60d NSE data.');
+    report = runWalkForwardValidation(200_000);
+  }
+
+  console.log('\n=== SingleTrade Quantitative Research Report ===');
+  console.log('Data Source:', report.dataSource);
+  console.log('\n[In-Sample vs Out-of-Sample]');
+  console.table([
+    {
+      Split: 'IS Baseline',
+      Trades: report.inSampleBaseline.totalTrades,
+      WinRate: `${report.inSampleBaseline.winRatePct}%`,
+      PF: report.inSampleBaseline.profitFactor,
+      NetRs: Math.round(report.inSampleBaseline.netPnlRs),
+      ChargesRs: Math.round(report.inSampleBaseline.totalChargesRs),
+      MaxDD: `${report.inSampleBaseline.maxDrawdownPct}%`,
+      Sharpe: report.inSampleBaseline.sharpeRatio,
+    },
+    {
+      Split: 'IS Quant V2',
+      Trades: report.inSampleQuant.totalTrades,
+      WinRate: `${report.inSampleQuant.winRatePct}%`,
+      PF: report.inSampleQuant.profitFactor,
+      NetRs: Math.round(report.inSampleQuant.netPnlRs),
+      ChargesRs: Math.round(report.inSampleQuant.totalChargesRs),
+      MaxDD: `${report.inSampleQuant.maxDrawdownPct}%`,
+      Sharpe: report.inSampleQuant.sharpeRatio,
+    },
+    {
+      Split: 'OOS Baseline',
+      Trades: report.outOfSampleBaseline.totalTrades,
+      WinRate: `${report.outOfSampleBaseline.winRatePct}%`,
+      PF: report.outOfSampleBaseline.profitFactor,
+      NetRs: Math.round(report.outOfSampleBaseline.netPnlRs),
+      ChargesRs: Math.round(report.outOfSampleBaseline.totalChargesRs),
+      MaxDD: `${report.outOfSampleBaseline.maxDrawdownPct}%`,
+      Sharpe: report.outOfSampleBaseline.sharpeRatio,
+    },
+    {
+      Split: 'OOS Quant V2',
+      Trades: report.outOfSampleQuant.totalTrades,
+      WinRate: `${report.outOfSampleQuant.winRatePct}%`,
+      PF: report.outOfSampleQuant.profitFactor,
+      NetRs: Math.round(report.outOfSampleQuant.netPnlRs),
+      ChargesRs: Math.round(report.outOfSampleQuant.totalChargesRs),
+      MaxDD: `${report.outOfSampleQuant.maxDrawdownPct}%`,
+      Sharpe: report.outOfSampleQuant.sharpeRatio,
+    },
+  ]);
+
+  if (report.rollingFolds) {
+    console.log('\n[Rolling Chronological Folds]');
+    console.table(
+      report.rollingFolds.map((f) => ({
+        Fold: f.label,
+        Trades: f.totalTrades,
+        WinRate: `${f.winRatePct}%`,
+        PF: f.profitFactor,
+        NetRs: Math.round(f.netPnlRs),
+        MaxDD: `${f.maxDrawdownPct}%`,
+        Sharpe: f.sharpeRatio,
+      }))
+    );
+  }
+
+  if (report.costSensitivity) {
+    console.log('\n[Slippage & Fee Stress Matrix]');
+    console.table(report.costSensitivity);
+  }
+
+  if (report.regimeBreakdown) {
+    console.log('\n[Regime Breakdown]');
+    console.table(report.regimeBreakdown);
+  }
+
+  if (report.monteCarlo) {
+    console.log('\n[Monte Carlo Bootstrap (2,000 runs)]', report.monteCarlo);
+  }
+
+  console.log(
+    '\nOOS Expectancy Edge:',
+    `+₹${report.oosExpectancyEdgeRs}/trade`,
+    '| OOS DD Reduction:',
+    `${report.oosDrawdownReductionPct}%`,
+    '| Validation Passed:',
+    report.passedValidation
+  );
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

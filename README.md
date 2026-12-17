@@ -27,7 +27,8 @@ because anyone who reaches it could place live orders. The browser asks for the 
 ## Running it every day by itself
 
 Set `AUTO_START=true` and the bot arms itself every weekday at 09:15 IST. It still applies
-every rule. To keep it running 24x7, follow [DEPLOY.md](DEPLOY.md). Netlify and Vercel cannot run the bot loop.
+every rule. To keep it running 24x7 for free (Oracle Cloud Always Free VM, with a static IP
+for Angel One orders), follow [DEPLOY.md](DEPLOY.md). Netlify and Vercel cannot run the bot loop.
 
 ## Data
 
@@ -42,10 +43,6 @@ Everything is stored in `data/` (gitignored):
 ## Checks
 
 - `npm test`: unit tests for sizing, signals, circuit breakers and the journal CSV.
-- `npm run lint`: TypeScript type check
+- `npm run lint`: TypeScript type check.
 
 Known review findings and their status are in [REVIEW.md](REVIEW.md).
-
-> **Safety:** This software can interact with a brokerage account. Run PAPER mode first,
-> independently verify broker order-type and API requirements, and do not enable LIVE trading
-> without reviewing the strategy, controls, and applicable regulations.
