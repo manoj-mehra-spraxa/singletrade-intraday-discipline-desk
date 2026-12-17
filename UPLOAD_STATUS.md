@@ -1,1 +1,0 @@
-The full project archive was inspected. Source files have not yet been uploaded because the available GitHub connector does not expose a local-file upload or filesystem-to-Git streaming operation in this session. Runtime data, credentials, and the 7.9 MB generated research dataset are intentionally excluded.

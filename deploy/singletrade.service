@@ -1,0 +1,18 @@
+# systemd unit: starts the desk on boot and restarts it if it crashes.
+# Install: sudo cp deploy/singletrade.service /etc/systemd/system/
+#          sudo systemctl enable --now singletrade
+[Unit]
+Description=SingleTrade intraday desk
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/singletrade
+# .env in WorkingDirectory is loaded by the app (dotenv).
+ExecStart=/usr/bin/npm start
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+{
+  "name": "SingleTrade — Intraday Discipline Desk",
+  "description": "Disciplined single-trade-per-day intraday execution console, position sizing calculator, and trade journal for Angel One SmartAPI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
