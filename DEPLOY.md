@@ -50,6 +50,8 @@ DESK_PASSWORD=<lamba strong password>
 AUTO_START=true
 ```
 
+Keep-alive (optional): server khud har `KEEPALIVE_SECONDS` (default 300) pe apne public URL ka `/api/health` ping karta hai, taaki Railway service ko sleep na kare. Railway `RAILWAY_PUBLIC_DOMAIN` khud set karta hai, kuch daalna nahi padta. Custom domain ho to `KEEPALIVE_URL=https://...` daalo. `/api/health` bina password ke khulta hai aur sirf `{ ok, uptimeSeconds }` deta hai.
+
 `DESK_PASSWORD` ke bina server start hi nahi hoga. Ye safety ke liye hai, kyunki URL public hota hai.
 
 ### 4. `data/` ke liye Volume (zaroori)
