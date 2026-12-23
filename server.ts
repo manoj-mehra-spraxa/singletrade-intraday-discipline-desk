@@ -21,7 +21,6 @@ import {
   computePerformanceMetrics,
   computeVolatilityAdjustedRiskPct,
   detectQuantSignal,
-  evaluateStatisticalEdgeGate,
   passesCostEfficiencyGate,
   passesPreExecutionSlippageGuard,
 } from './src/lib/quantEngine.ts';
@@ -30,6 +29,7 @@ import {
   runWalkForwardOnDataset,
   runWalkForwardValidation,
 } from './src/lib/quantBacktest.ts';
+import { evaluateLiveGates } from './src/lib/liveGates.ts';
 import {
   getCachedScripMasterDate,
   resolveWatchlistTokens,
@@ -38,7 +38,10 @@ import {
   cancelSmartApiOrder,
   fetchSmartApiFiveMinCandles,
   fetchSmartApiLtp,
+  fetchSmartApiNetPositions,
+  fetchSmartApiOrderBook,
   fetchSmartApiRmsNet,
+  findLiveOrderByTag,
   getSmartApiFillPrice,
   getSmartApiOrder,
   getSmartApiOrderStatus,
@@ -57,7 +60,7 @@ import {
   JOURNAL_CSV_HEADER,
   manageActivePositionStep,
   parseJournalCsv,
-  roundToTick,
+  reconcileBrokerPositions,
   serializeJournalCsv,
 } from './src/lib/tradingRules.ts';
 import type {
@@ -65,17 +68,21 @@ import type {
   CandleBar,
   DeskSessionState,
   JournalEntry,
+  LiveGateReport,
   OutcomeStatus,
   SmartApiStatus,
   TradeDirection,
+  ValidationArtifact,
   WatchlistCandidate,
 } from './src/lib/types.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 // Loopback by default. Exposing the desk (HOST=0.0.0.0, e.g. Cloud Run) requires DESK_PASSWORD.
 const HOST = process.env.HOST?.trim() || '127.0.0.1';
 const DESK_PASSWORD = process.env.DESK_PASSWORD?.trim() || '';
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = path.resolve(process.cwd(), process.env.DATA_DIR?.trim() || 'data');
+const VALIDATION_REPORT_PATH = path.resolve(process.cwd(), 'research', 'validation_report.json');
+const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL?.trim() || '';
 const JOURNAL_CSV_PATH = path.join(DATA_DIR, 'trade_journal.csv');
 const STATE_JSON_PATH = path.join(DATA_DIR, 'agent_state.json');
 
@@ -90,6 +97,8 @@ let lastSmartApiError: string | null = null;
 let autoLoopBusy = false;
 let lastScanAtMs = 0;
 let lastPositionPollAtMs = 0;
+let lastCycleDoneMs = 0;
+let lastAlertText = '';
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -97,6 +106,56 @@ function errorMessage(err: unknown): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Unattended operation needs a human to hear about trades and failures.
+ * POSTs {text, content} so Slack, Discord, and Telegram (chat_id in the URL) all accept it.
+ */
+function notify(text: string) {
+  console.error(`[ALERT] ${text}`);
+  if (!ALERT_WEBHOOK_URL || text === lastAlertText) return; // no repeat spam every 15s poll
+  lastAlertText = text;
+  const message = `SingleTrade: ${text}`;
+  fetch(ALERT_WEBHOOK_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: message, content: message }),
+    signal: AbortSignal.timeout(5000),
+  }).catch((err) => console.error('Alert webhook failed:', errorMessage(err)));
+}
+
+/** Broker order tags (≤20 alphanumerics). The entry tag is fixed per day: one entry, ever. */
+function entryOrderTag(istDate: string): string {
+  return `ST${istDate.replace(/-/g, '').slice(2)}E`;
+}
+function orderTag(kind: 'S' | 'X' | 'H'): string {
+  return `ST${getTodayIstDateString().replace(/-/g, '').slice(2)}${kind}${Date.now().toString(36).slice(-6)}`;
+}
+
+function loadValidationArtifact(): ValidationArtifact | null {
+  try {
+    return JSON.parse(fs.readFileSync(VALIDATION_REPORT_PATH, 'utf-8')) as ValidationArtifact;
+  } catch {
+    return null;
+  }
+}
+
+function computeLiveGates(store: PersistedServerStore, journal: JournalEntry[]): LiveGateReport {
+  return evaluateLiveGates({
+    journal,
+    capital: store.session.capital ?? 0,
+    today: store.session.date,
+    research: loadValidationArtifact(),
+    orderTypesConfirmed: process.env.ANGEL_ORDER_TYPES_CONFIRMED?.trim() === 'true',
+    publicIpConfigured: Boolean(process.env.ANGEL_PUBLIC_IP?.trim()),
+    killSwitchReason: store.session.killSwitchReason,
+  });
+}
+
+/** Broker positions the desk does not own. Non-empty = never open a new trade. */
+async function strayBrokerPositions(jwtToken: string): Promise<string[]> {
+  return reconcileBrokerPositions(null, await fetchSmartApiNetPositions(jwtToken)).strays;
 }
 
 // One lock for everything that reads+writes the store or places orders, so the
@@ -358,6 +417,7 @@ function closePositionToJournal(params: {
   store.session.botStatus = 'DONE_TODAY';
   store.session.botStatusMessage = `Trade closed (${outcome}). Net P&L ₹${netPnl.toFixed(2)} (${pnlPct.toFixed(2)}%) logged to trade_journal.csv.`;
   saveStore(store);
+  notify(`${pos.mode} ${pos.symbol} closed (${outcome}) @ ₹${lastExitPrice.toFixed(2)}, net ₹${netPnl.toFixed(2)}.`);
 
   return { entry, updatedJournal };
 }
@@ -481,6 +541,23 @@ async function executePickedTrade(params: {
   const limitPrice = computeMarketableLimitPrice(px, side);
   let entryOrderId = 'PAPER';
   let actualEntry = px;
+  const entryTag = entryOrderTag(store.session.date);
+
+  if (isLive) {
+    // The broker is the source of truth, not our state file (which can be lost or stale).
+    const strays = await strayBrokerPositions(jwtToken);
+    const priorEntry = findLiveOrderByTag(await fetchSmartApiOrderBook(jwtToken), entryTag);
+    if (strays.length > 0 || priorEntry) {
+      store.session.autoRunning = false;
+      store.session.botStatus = 'BLOCKED';
+      store.session.botStatusMessage = priorEntry
+        ? `Today's entry order already exists at the broker (${priorEntry.orderid}, ${priorEntry.orderstatus}). Not placing a second one.`
+        : `Broker shows open positions the desk does not own (${strays.join(', ')}). Close or reconcile them before the bot trades.`;
+      saveStore(store);
+      notify(store.session.botStatusMessage);
+      return true;
+    }
+  }
 
   // The attempt counts for the day even if the order never fills.
   store.session.tradeAttemptedDate = store.session.date;
@@ -495,15 +572,17 @@ async function executePickedTrade(params: {
       ordertype: 'LIMIT',
       quantity: qty,
       price: limitPrice,
+      ordertag: entryTag,
     });
 
     let filled = false;
     for (let i = 0; i < 12; i++) {
-      const status = await getSmartApiOrderStatus(jwtToken, entryOrderId);
-      if (String(status || '').toLowerCase() === 'complete') {
+      const status = String((await getSmartApiOrderStatus(jwtToken, entryOrderId)) || '').toLowerCase();
+      if (status === 'complete') {
         filled = true;
         break;
       }
+      if (status === 'rejected' || status === 'cancelled') break; // no point waiting 60s
       await sleep(5000);
     }
 
@@ -579,6 +658,7 @@ async function executePickedTrade(params: {
         ordertype: 'STOPLOSS_MARKET',
         quantity: qty,
         triggerprice: sl,
+        ordertag: orderTag('S'),
       });
     } catch (slErr) {
       // Rule 4: SL failed -> immediate market exit. Journaled, so the loss limits
@@ -596,6 +676,7 @@ async function executePickedTrade(params: {
           transactiontype: exitSide,
           ordertype: 'MARKET',
           quantity: qty,
+          ordertag: orderTag('X'),
         });
         exitPx = await getSmartApiFillPrice(jwtToken, exitOid, ltpOf);
       } catch (exitErr) {
@@ -631,6 +712,7 @@ async function executePickedTrade(params: {
   store.session.botStatus = 'IN_POSITION';
   store.session.botStatusMessage = `Monitoring ${side} ${candidate.symbol} x${qty} every 15s (Entry ₹${actualEntry.toFixed(2)}, SL ₹${sl.toFixed(2)}, T1 ₹${t1.toFixed(2)}, T2 ₹${t2.toFixed(2)}).`;
   saveStore(store);
+  notify(`${position.mode} ${side} ${candidate.symbol} x${qty} @ ₹${actualEntry.toFixed(2)}, SL ₹${sl.toFixed(2)}.`);
   return true;
 }
 
@@ -646,12 +728,16 @@ async function scanWatchlistLive(params: {
   const nowIstMin = getCurrentIstMinutes();
   const nowStr = `${todayStr} ${formatIstMinutes(nowIstMin)}`;
   const scanIst = `${formatIstMinutes(nowIstMin)} IST`;
-  const perf = computePerformanceMetrics(journal, capital);
+  // Throttle on this mode's own record, and on drawdown *now* (as the backtest
+  // does), not the worst drawdown ever seen.
+  const modeJournal = journal.filter((e) => e.mode === store.session.mode.toLowerCase());
+  const perf = computePerformanceMetrics(modeJournal, capital);
   let consecutiveLosses = 0;
-  for (let j = journal.length - 1; j >= 0; j--) {
-    if (journal[j].pnl_rs < 0) consecutiveLosses++;
+  for (let j = modeJournal.length - 1; j >= 0; j--) {
+    if (modeJournal[j].pnl_rs < 0) consecutiveLosses++;
     else break;
   }
+  const staleSymbols = new Set<string>();
 
   const rankedCandidates: Array<{
     item: WatchlistCandidate;
@@ -695,16 +781,26 @@ async function scanWatchlistLive(params: {
     if (lastBar) {
       item.ltp = lastBar.close;
     }
+    // The newest closed bar starts 5-10 min ago. Older = feed lag/outage: never signal on it.
+    if (!lastBar || nowIstMin - lastBar.minutes > 12) {
+      staleSymbols.add(item.symbol);
+      item.scanNote = lastBar
+        ? `Skipped: stale candles (last bar ${lastBar.time} IST)`
+        : 'Skipped: no closed candles yet';
+    }
   }
 
   // Pass 2: Evaluate cross-sectional Market Breadth + Regime + Alpha Scoring
   const breadth = computeMarketBreadth(
-    store.watchlist.map((w) => w.candles).filter((c) => c.length >= 3)
+    store.watchlist
+      .filter((w) => !staleSymbols.has(w.symbol))
+      .map((w) => w.candles)
+      .filter((c) => c.length >= 3)
   );
 
   for (let idx = 0; idx < store.watchlist.length; idx++) {
     const item = store.watchlist[idx];
-    if (!item.token || item.candles.length === 0) continue;
+    if (!item.token || item.candles.length === 0 || staleSymbols.has(item.symbol)) continue;
 
     const bars = item.candles;
     const lastBar = bars[bars.length - 1];
@@ -749,7 +845,7 @@ async function scanWatchlistLive(params: {
         regime: sig.regime?.regime ?? 'TREND_EXPANSION',
         atrPct: sig.regime?.atrPct ?? 0.25,
         consecutiveLosses,
-        drawdownPct: perf.maxDrawdownPct,
+        drawdownPct: perf.currentDrawdownPct,
       });
       const qty = botSize({
         capital,
@@ -860,6 +956,51 @@ function journalStopHit(store: PersistedServerStore, journal: JournalEntry[], ex
   });
 }
 
+/**
+ * Exits the whole open position now (MARKET in LIVE, LTP in PAPER) and journals it.
+ * If the exchange SL had already filled, journals that instead: the position was flat.
+ */
+async function flattenActivePosition(
+  store: PersistedServerStore,
+  journal: JournalEntry[],
+  jwtToken: string,
+  why: string,
+  lesson: string
+): Promise<{ entry: JournalEntry; updatedJournal: JournalEntry[] }> {
+  const pos = store.session.activePosition;
+  if (!pos) throw new Error('No active position open.');
+  const ltpOf = () =>
+    fetchSmartApiLtp(jwtToken, { exchange: 'NSE', tradingsymbol: pos.symbol, symboltoken: pos.token });
+
+  const filledSlPx = await cancelLiveSl(store, jwtToken, pos.lastLtp);
+  if (filledSlPx !== null) return journalStopHit(store, journal, filledSlPx);
+
+  let exitPx: number;
+  if (pos.mode === 'LIVE') {
+    const oid = await placeSmartApiOrder(jwtToken, {
+      exchange: 'NSE',
+      tradingsymbol: pos.symbol,
+      symboltoken: pos.token,
+      transactiontype: pos.direction === 'BUY' ? 'SELL' : 'BUY',
+      ordertype: 'MARKET',
+      quantity: pos.remainingQty,
+      ordertag: orderTag('X'),
+    });
+    exitPx = await getSmartApiFillPrice(jwtToken, oid, ltpOf);
+  } else {
+    exitPx = await ltpOf();
+  }
+  return closePositionToJournal({
+    store,
+    journal,
+    lastExitPrice: exitPx,
+    outcome: 'manual',
+    reason: `${why} market exit @ ₹${exitPx.toFixed(2)}.`,
+    lesson,
+    eventType: 'MANUAL_EXIT',
+  });
+}
+
 async function pollActivePositionLive(
   store: PersistedServerStore,
   journal: JournalEntry[],
@@ -878,10 +1019,25 @@ async function pollActivePositionLive(
       symboltoken: pos.token,
     });
 
+  // Server was down through square-off: MIS is auto-closed by the broker, and a
+  // paper position must not live into a new day. Price it at the last LTP seen.
+  if (store.session.date !== getTodayIstDateString()) {
+    closePositionToJournal({
+      store,
+      journal,
+      lastExitPrice: pos.lastLtp,
+      outcome: 'time',
+      reason: `Desk was offline at square-off; exit priced at last seen LTP ₹${pos.lastLtp.toFixed(2)}.`,
+      lesson: 'VERIFY exit price against the contract note: desk missed the 15:10 square-off.',
+      eventType: 'TIME_EXIT_310',
+    });
+    return;
+  }
+
   const currentLtp = await ltpOf();
   pos.lastLtp = currentLtp;
 
-  const closeMarket = async (qty: number): Promise<number> => {
+  const closeMarket = async (qty: number, tag: 'X' | 'H' = 'X'): Promise<number> => {
     if (!isLive) return ltpOf();
     const oid = await placeSmartApiOrder(jwtToken, {
       exchange: 'NSE',
@@ -890,6 +1046,7 @@ async function pollActivePositionLive(
       transactiontype: exitSide,
       ordertype: 'MARKET',
       quantity: qty,
+      ordertag: orderTag(tag),
     });
     return getSmartApiFillPrice(jwtToken, oid, ltpOf);
   };
@@ -912,6 +1069,7 @@ async function pollActivePositionLive(
         ordertype: 'STOPLOSS_MARKET',
         quantity: pos.remainingQty,
         triggerprice: stopPrice,
+        ordertag: orderTag('S'),
       });
       saveStore(store);
       return true;
@@ -948,6 +1106,49 @@ async function pollActivePositionLive(
     if (slPx !== null) {
       journalStopHit(store, journal, slPx);
       return;
+    }
+    // Compare with what the broker actually holds.
+    const { heldQty, seen, strays } = reconcileBrokerPositions(pos, await fetchSmartApiNetPositions(jwtToken));
+    if (strays.length > 0) notify(`Broker holds positions the desk does not own: ${strays.join(', ')}.`);
+    if (!seen) {
+      notify(`Broker position book has no ${pos.symbol} row; managing on the desk's record. Check the broker.`);
+    } else if (heldQty === 0) {
+      // Closed outside the desk (broker app, RMS square-off). The resting SL-M would
+      // otherwise open a fresh reverse position when touched: cancel it first.
+      const slFillPx = await cancelLiveSl(store, jwtToken, currentLtp);
+      closePositionToJournal({
+        store,
+        journal,
+        lastExitPrice: slFillPx ?? currentLtp,
+        outcome: slFillPx !== null ? 'stop' : 'manual',
+        reason: `Broker shows ${pos.symbol} flat; position was closed outside the desk.`,
+        lesson: 'VERIFY exit price against the contract note: priced from LTP at detection.',
+        eventType: slFillPx !== null ? 'SL_HIT' : 'MANUAL_EXIT',
+      });
+      return;
+    } else if (heldQty !== d * pos.remainingQty) {
+      const partlyClosed = heldQty * d > 0 && Math.abs(heldQty) < pos.remainingQty;
+      if (!partlyClosed) {
+        store.session.botStatusMessage = `Broker holds ${heldQty} ${pos.symbol}, desk expects ${d * pos.remainingQty}. Not acting until reconciled at the broker.`;
+        saveStore(store);
+        notify(store.session.botStatusMessage);
+        return;
+      }
+      // Some qty left without the desk (crash mid half-book, broker app). Protection
+      // first: resize the stop to what is really held. A stop for the old qty would
+      // open a reverse position when touched. Booked P&L for the gap is estimated at LTP.
+      const gone = pos.remainingQty - Math.abs(heldQty);
+      const slFillPx = await cancelLiveSl(store, jwtToken, currentLtp);
+      if (slFillPx !== null) {
+        journalStopHit(store, journal, slFillPx);
+        return;
+      }
+      pos.bookedPnlRupees += (currentLtp - pos.entryPrice) * d * gone;
+      pos.bookedTurnoverRupees = (pos.bookedTurnoverRupees ?? 0) + currentLtp * gone;
+      pos.remainingQty = Math.abs(heldQty);
+      saveStore(store);
+      notify(`${pos.symbol}: ${gone} qty closed outside the desk. Now managing ${pos.remainingQty} with a resized stop; verify P&L against the contract note.`);
+      if (!(await placeSlProtect(pos.currentSl))) return;
     }
     // No live SL on record (e.g. a crash between cancel and re-place): put it back first.
     if (!pos.slOrderId && !(await placeSlProtect(pos.currentSl))) return;
@@ -1033,7 +1234,7 @@ async function pollActivePositionLive(
     if (half > 0) {
       let fillPx: number;
       try {
-        fillPx = await closeMarket(half);
+        fillPx = await closeMarket(half, 'H');
       } catch (err) {
         // Put the old stop back before surfacing the error.
         await placeSlProtect(pos.currentSl);
@@ -1080,6 +1281,7 @@ async function runAutoBackgroundCycle(): Promise<void> {
   autoLoopBusy = true;
   try {
     await withLock(autoCycleLocked);
+    lastCycleDoneMs = Date.now();
   } catch (err) {
     console.error('Auto cycle failed:', err);
   } finally {
@@ -1142,6 +1344,9 @@ async function autoCycleLocked(): Promise<void> {
 
     const capital = store.session.capital ?? (await fetchSmartApiRmsNet(tokens.jwtToken));
     store.session.capital = capital;
+    // Early live trades size against a slice of capital (liveGates.liveCapitalFraction).
+    const sizingCapital =
+      store.session.mode === 'LIVE' ? capital * computeLiveGates(store, journal).liveCapitalFraction : capital;
     store.session.botStatus = 'SCANNING';
     store.session.botStatusMessage = `Scanning ${store.watchlist.filter((w) => w.token).length} NSE stocks on live 5-min closed candles...`;
     saveStore(store);
@@ -1149,7 +1354,7 @@ async function autoCycleLocked(): Promise<void> {
     await scanWatchlistLive({
       store,
       jwtToken: tokens.jwtToken,
-      capital,
+      capital: sizingCapital,
       allowAutoEntry: true,
       journal,
     });
@@ -1162,12 +1367,13 @@ async function autoCycleLocked(): Promise<void> {
     latest.session.botStatusMessage = msg;
     latest.session.autoRunning = false;
     saveStore(latest);
+    notify(`ERROR${latest.session.activePosition ? ` (position ${latest.session.activePosition.symbol} open)` : ''}: ${msg}`);
   }
 }
 
 /**
  * Logs in, fetches RMS capital, applies every pre-trade rule (one trade a day,
- * loss limits, 20 paper trades before LIVE) and arms Auto Mode. Shared by the
+ * loss limits, kill switch, LIVE gates) and arms Auto Mode. Shared by the
  * Start button and the daily auto-start. Call under the lock.
  * status 502 = login/network failure (worth retrying); 400/403 = blocked by config or rules.
  */
@@ -1175,6 +1381,9 @@ async function armBot(
   store: PersistedServerStore,
   journal: JournalEntry[]
 ): Promise<{ status: number; error?: string }> {
+  if (store.session.killSwitchReason) {
+    return { status: 403, error: `Kill switch engaged: ${store.session.killSwitchReason}. Release it first.` };
+  }
   if (!getSmartApiStatus().allConfigured) {
     return {
       status: 400,
@@ -1203,15 +1412,26 @@ async function armBot(
       saveStore(store);
       return { status: 403, error: store.session.botStatusMessage };
     }
-    const edgeGate = evaluateStatisticalEdgeGate(journal, capital);
-    if (store.session.mode === 'LIVE' && !edgeGate.readyForLive) {
-      return {
-        status: 403,
-        error: edgeGate.reason,
-      };
-    }
     if (store.session.mode === 'LIVE' && cb.paperOnlyNextDay) {
       store.session.mode = 'PAPER';
+    }
+    if (store.session.mode === 'LIVE') {
+      // Gates are re-checked every arm, not just at the GO LIVE click: research goes
+      // stale, paper results can sour, and the broker may hold positions we don't own.
+      const gates = computeLiveGates(store, journal);
+      const failed = gates.checks.filter((c) => !c.passed);
+      const strays = failed.length === 0 ? await strayBrokerPositions(tokens.jwtToken) : [];
+      if (failed.length > 0 || strays.length > 0) {
+        store.session.autoRunning = false;
+        store.session.botStatus = 'BLOCKED';
+        store.session.botStatusMessage =
+          failed.length > 0
+            ? `LIVE gate failed: ${failed[0].label} (${failed[0].detail})${failed.length > 1 ? ` +${failed.length - 1} more` : ''}.`
+            : `Broker shows open positions the desk does not own (${strays.join(', ')}).`;
+        saveStore(store);
+        notify(store.session.botStatusMessage);
+        return { status: 403, error: store.session.botStatusMessage };
+      }
     }
 
     if (store.watchlist.some((w) => !w.token)) {
@@ -1314,7 +1534,12 @@ async function startServer() {
   const app = express();
   // Before auth so uptime monitors need no password. Exposes nothing sensitive.
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, uptimeSeconds: Math.round(process.uptime()) });
+    res.json({
+      ok: true,
+      uptimeSeconds: Math.round(process.uptime()),
+      // Should stay under ~10s. Growing = loop stuck (e.g. a hung broker call holding the lock).
+      lastCycleAgeSeconds: lastCycleDoneMs ? Math.round((Date.now() - lastCycleDoneMs) / 1000) : null,
+    });
   });
   if (DESK_PASSWORD) app.use(requireDeskPassword);
   app.use(express.json());
@@ -1338,7 +1563,7 @@ async function startServer() {
       circuitBreakers,
       smartApiStatus: getSmartApiStatus(),
       performanceMetrics: computePerformanceMetrics(journal, capital > 0 ? capital : 200_000),
-      statisticalEdgeGate: evaluateStatisticalEdgeGate(journal, capital > 0 ? capital : 200_000),
+      liveGates: computeLiveGates(store, journal),
       marketBreadth,
     });
   });
@@ -1483,21 +1708,16 @@ async function startServer() {
         return;
       }
       const liveCb = evaluateCircuitBreakers(journal, store.session.capital, store.session.date);
-      const edgeGate = evaluateStatisticalEdgeGate(journal, store.session.capital);
-      if (!liveCb.liveEligible) {
+      const failed = computeLiveGates(store, journal).checks.filter((c) => !c.passed);
+      if (failed.length > 0) {
         res.status(403).json({
-          error:
-            liveCb.activeAlerts[0] ||
-            `Need 20 paper trades in trade_journal.csv before live mode (${liveCb.paperTradeCount}/20 completed).`,
+          error: `LIVE blocked by ${failed.length} gate(s): ${failed.map((c) => c.label).join('; ')}.`,
         });
-        return;
-      }
-      if (!edgeGate.readyForLive) {
-        res.status(403).json({ error: edgeGate.reason });
         return;
       }
       store.session.mode = 'LIVE';
       saveStore(store);
+      notify('Switched to LIVE mode.');
       res.json({
         session: store.session,
         circuitBreakers: liveCb,
@@ -1595,92 +1815,84 @@ async function startServer() {
     }
   }));
 
+  // Full state payload after an action that may have closed the position.
+  const stateAfter = (store: PersistedServerStore, journal: JournalEntry[], extra: object = {}) => ({
+    session: store.session,
+    watchlist: store.watchlist,
+    journal,
+    circuitBreakers: evaluateCircuitBreakers(journal, store.session.capital ?? 0, store.session.date),
+    smartApiStatus: getSmartApiStatus(),
+    liveGates: computeLiveGates(store, journal),
+    ...extra,
+  });
+
   app.post('/api/trade/exit', locked(async (req, res) => {
     const store = loadStore();
     const journal = loadJournal();
-    const pos = store.session.activePosition;
-    if (!pos) {
+    if (!store.session.activePosition) {
       res.status(400).json({ error: 'No active position open.' });
       return;
     }
-
     const { lesson } = (req.body || {}) as { lesson?: string };
-
     try {
       const tokens = await ensureSmartApiSession();
-      const isLive = pos.mode === 'LIVE';
-      const exitSide: TradeDirection = pos.direction === 'BUY' ? 'SELL' : 'BUY';
-
-      // If the exchange SL already filled, the position is flat: journal it as a stop.
-      const filledSlPx = await cancelLiveSl(store, tokens.jwtToken, pos.lastLtp);
-      if (filledSlPx !== null) {
-        const { entry, updatedJournal } = journalStopHit(store, journal, filledSlPx);
-        res.json({
-          session: store.session,
-          watchlist: store.watchlist,
-          journal: updatedJournal,
-          circuitBreakers: evaluateCircuitBreakers(
-            updatedJournal,
-            store.session.capital ?? 0,
-            store.session.date
-          ),
-          smartApiStatus: getSmartApiStatus(),
-          closedEntry: entry,
-        });
-        return;
-      }
-
-      let exitPx: number;
-      if (isLive) {
-        const oid = await placeSmartApiOrder(tokens.jwtToken, {
-          exchange: 'NSE',
-          tradingsymbol: pos.symbol,
-          symboltoken: pos.token,
-          transactiontype: exitSide,
-          ordertype: 'MARKET',
-          quantity: pos.remainingQty,
-        });
-        exitPx = await getSmartApiFillPrice(tokens.jwtToken, oid, async () =>
-          fetchSmartApiLtp(tokens.jwtToken, {
-            exchange: 'NSE',
-            tradingsymbol: pos.symbol,
-            symboltoken: pos.token,
-          })
-        );
-      } else {
-        exitPx = await fetchSmartApiLtp(tokens.jwtToken, {
-          exchange: 'NSE',
-          tradingsymbol: pos.symbol,
-          symboltoken: pos.token,
-        });
-      }
-
-      const { entry, updatedJournal } = closePositionToJournal({
+      const { entry, updatedJournal } = await flattenActivePosition(
         store,
         journal,
-        lastExitPrice: exitPx,
-        outcome: 'manual',
-        reason: `Manual market exit @ ₹${exitPx.toFixed(2)}.`,
-        lesson: lesson?.trim() || 'Manual market exit triggered by trader.',
-        eventType: 'MANUAL_EXIT',
-      });
-
-      res.json({
-        session: store.session,
-        watchlist: store.watchlist,
-        journal: updatedJournal,
-        circuitBreakers: evaluateCircuitBreakers(
-          updatedJournal,
-          store.session.capital ?? 0,
-          store.session.date
-        ),
-        smartApiStatus: getSmartApiStatus(),
-        closedEntry: entry,
-      });
+        tokens.jwtToken,
+        'Manual',
+        lesson?.trim() || 'Manual market exit triggered by trader.'
+      );
+      res.json(stateAfter(store, updatedJournal, { closedEntry: entry }));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Emergency exit failed';
-      res.status(502).json({ error: msg });
+      res.status(502).json({ error: errorMessage(err) || 'Emergency exit failed' });
     }
+  }));
+
+  // Kill switch: stop the bot, flatten any position, and refuse to re-arm (also
+  // across restarts and AUTO_START) until a human releases it.
+  app.post('/api/kill', locked(async (req, res) => {
+    const store = loadStore();
+    let journal = loadJournal();
+    const { engage = true, reason } = (req.body || {}) as { engage?: boolean; reason?: string };
+
+    if (!engage) {
+      store.session.killSwitchReason = null;
+      store.session.botStatus = store.session.activePosition ? 'IN_POSITION' : 'IDLE';
+      store.session.botStatusMessage = 'Kill switch released. Start Auto Mode to resume.';
+      saveStore(store);
+      notify('Kill switch released.');
+      res.json(stateAfter(store, journal));
+      return;
+    }
+
+    const why = reason?.trim().slice(0, 200) || 'Engaged from desk';
+    store.session.killSwitchReason = why;
+    store.session.autoRunning = false;
+    store.session.botStatus = 'BLOCKED';
+    store.session.botStatusMessage = `Kill switch engaged: ${why}`;
+    saveStore(store);
+    notify(`KILL SWITCH engaged: ${why}`);
+
+    if (store.session.activePosition) {
+      try {
+        const tokens = await ensureSmartApiSession();
+        journal = (
+          await flattenActivePosition(store, journal, tokens.jwtToken, 'Kill switch', `Kill switch: ${why}`)
+        ).updatedJournal;
+        store.session.botStatus = 'BLOCKED';
+        store.session.botStatusMessage = `Kill switch engaged: ${why}. Position flattened.`;
+        saveStore(store);
+      } catch (err) {
+        const msg = `Kill switch engaged but flatten FAILED (${errorMessage(err)}). Exit at the broker now; the exchange SL is restored on the next poll.`;
+        store.session.botStatusMessage = msg;
+        saveStore(store);
+        notify(msg);
+        res.status(502).json({ error: msg });
+        return;
+      }
+    }
+    res.json(stateAfter(store, journal));
   }));
 
   app.get('/api/journal/export', (_req, res) => {
@@ -1705,7 +1917,7 @@ async function startServer() {
     }
     res.json({
       performanceMetrics: computePerformanceMetrics(journal, capital),
-      statisticalEdgeGate: evaluateStatisticalEdgeGate(journal, capital),
+      liveGates: computeLiveGates(store, journal),
       walkForward,
     });
   });

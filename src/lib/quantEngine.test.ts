@@ -12,7 +12,6 @@ import {
   computeVolatilityAdjustedRiskPct,
   detectMarketRegime,
   detectQuantSignal,
-  evaluateStatisticalEdgeGate,
   getAdaptiveRiskPct,
   passesCostEfficiencyGate,
   passesPreExecutionSlippageGuard,
@@ -180,23 +179,6 @@ test('volatility-adjusted risk, slippage guard, cost gate, and statistical edge 
     passesCostEfficiencyGate({ capital: 200_000, entry: 1000, qty: 100, riskPct: 0.03 }),
     true
   );
-
-  // Statistical edge gate blocks 20 losing paper trades from going LIVE
-  const losingPaper: JournalEntry[] = Array.from({ length: 20 }, (_, i) => ({
-    id: `l-${i}`, date: `2026-11-${String((i % 28) + 1).padStart(2, '0')}`,
-    mode: 'paper', symbol: 'SBIN-EQ', side: 'BUY',
-    entry: 800, exit: 792, qty: 100, sl: 792, t1: 815, t2: 830,
-    pnl_rs: -850, pnl_pct: -0.42, charges: 150, outcome: 'stop', reason: 'ORB', lesson: '',
-  }));
-  assert.equal(evaluateStatisticalEdgeGate(losingPaper, 200_000).readyForLive, false);
-
-  const winningPaper: JournalEntry[] = Array.from({ length: 20 }, (_, i) => ({
-    id: `w-${i}`, date: `2026-11-${String((i % 28) + 1).padStart(2, '0')}`,
-    mode: 'paper', symbol: 'SBIN-EQ', side: 'BUY',
-    entry: 800, exit: 814, qty: 100, sl: 792, t1: 815, t2: 830,
-    pnl_rs: 1200, pnl_pct: 0.6, charges: 150, outcome: 'target2', reason: 'DRIFT', lesson: '',
-  }));
-  assert.equal(evaluateStatisticalEdgeGate(winningPaper, 200_000).readyForLive, true);
 });
 
 test('computePerformanceMetrics and Monte Carlo simulation produce accurate statistics', () => {
@@ -240,6 +222,7 @@ test('Bias-free Walk-Forward Validation passes on genuine 60-day NSE data (when 
     assert.ok(nseReport.outOfSampleQuant.profitFactor >= 1.2);
     assert.ok(nseReport.inSampleQuant.profitFactor >= 1.1);
     assert.ok((nseReport.rollingFolds ?? []).every((f) => f.netPnlRs > 0));
+    assert.equal(nseReport.robustness?.length, 10);
   }
 
   const fallbackReport = runWalkForwardValidation(200_000);

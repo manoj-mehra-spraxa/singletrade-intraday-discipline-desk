@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { BUILTIN_WATCHLIST } from '../src/lib/botEngine.ts';
+import { evaluateLiveGates } from '../src/lib/liveGates.ts';
+import { STRATEGY_VERSION } from '../src/lib/quantEngine.ts';
+import { getTodayIstDateString } from '../src/lib/tradingRules.ts';
+import type { ValidationArtifact } from '../src/lib/types.ts';
 import {
   buildHistoricalDaysFromRawMap,
   runWalkForwardOnDataset,
@@ -8,6 +12,8 @@ import {
 } from '../src/lib/quantBacktest.ts';
 
 const RESEARCH_CACHE = path.resolve(process.cwd(), 'research', 'nse_5m_60d.json');
+// Read by the LIVE gates (src/lib/liveGates.ts). Only real-data runs are written.
+const VALIDATION_REPORT = path.resolve(process.cwd(), 'research', 'validation_report.json');
 
 async function fetchHistoricalNseDataset(): Promise<
   Record<
@@ -101,6 +107,7 @@ async function fetchHistoricalNseDataset(): Promise<
 async function main() {
   const forceFetch = process.argv.includes('--fetch');
   let report;
+  let dateRange: [string, string] | null = null;
 
   if (forceFetch || fs.existsSync(RESEARCH_CACHE)) {
     const rawMap = forceFetch
@@ -111,6 +118,7 @@ async function main() {
       `Loaded ${days.length} real NSE trading sessions (${days[0]?.date} to ${days[days.length - 1]?.date}).`
     );
     report = runWalkForwardOnDataset(days, 200_000, 'HISTORICAL_NSE');
+    dateRange = [days[0].date, days[days.length - 1].date];
   } else {
     console.log('No research/nse_5m_60d.json cache found; running synthetic stress suite. Pass --fetch to pull live 60d NSE data.');
     report = runWalkForwardValidation(200_000);
@@ -191,6 +199,11 @@ async function main() {
     console.log('\n[Monte Carlo Bootstrap (2,000 runs)]', report.monteCarlo);
   }
 
+  if (report.robustness) {
+    console.log('\n[Robustness: each tuned parameter nudged one step]');
+    console.table(report.robustness);
+  }
+
   console.log(
     '\nOOS Expectancy Edge:',
     `+₹${report.oosExpectancyEdgeRs}/trade`,
@@ -199,6 +212,26 @@ async function main() {
     '| Validation Passed:',
     report.passedValidation
   );
+
+  if (!dateRange) return; // synthetic data never feeds the live gates
+  const artifact: ValidationArtifact = {
+    generatedAt: new Date().toISOString(),
+    strategyVersion: STRATEGY_VERSION,
+    firstDate: dateRange[0],
+    lastDate: dateRange[1],
+    report,
+  };
+  fs.writeFileSync(VALIDATION_REPORT, JSON.stringify(artifact, null, 2));
+  const research = evaluateLiveGates({
+    journal: [],
+    capital: 200_000,
+    today: getTodayIstDateString(),
+    research: artifact,
+    orderTypesConfirmed: true,
+    publicIpConfigured: true,
+  }).checks.filter((c) => c.group === 'RESEARCH');
+  console.log(`\n[LIVE research gates for ${STRATEGY_VERSION}] -> ${path.relative(process.cwd(), VALIDATION_REPORT)}`);
+  for (const c of research) console.log(`${c.passed ? 'PASS' : 'FAIL'}  ${c.label} — ${c.detail}`);
 }
 
 main().catch((err) => {

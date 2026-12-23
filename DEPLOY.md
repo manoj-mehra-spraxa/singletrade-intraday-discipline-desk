@@ -171,5 +171,13 @@ Wo serverless hain. Function thodi der chalta hai aur band ho jaata hai, disk re
 
 ## LIVE se pehle
 
-1. **Order types:** Angel One ke 1 April 2026 wale notice ke hisaab se algo mein MARKET/IOC orders allowed nahi ho sakte. Bot exit ke liye MARKET aur SL ke liye STOPLOSS_MARKET use karta hai. **Pehle Angel One se confirm karo**, warna exits fail ho sakte hain.
-2. **Pehle PAPER chalao:** LIVE unlock hone ke liye journal mein 20 paper trades chahiye. Kuch hafte dekho ki roz sab apne aap theek chal raha hai.
+LIVE tab tak lock rehta hai jab tak **Rules & Safety** page pe har gate hara (✓) na ho. Ye gates har baar bot arm hone pe dobara check hote hain. Poori list aur reason `AUDIT.md` mein hai.
+
+1. **Order types:** Angel One ke 1 April 2026 wale notice ke hisaab se algo mein MARKET/IOC orders allowed nahi ho sakte. Bot exit ke liye MARKET aur SL ke liye STOPLOSS_MARKET use karta hai. **Pehle Angel One se confirm karo**, warna exits fail ho sakte hain. Confirm hone ke baad hi `.env` mein `ANGEL_ORDER_TYPES_CONFIRMED=true` likho.
+2. **Static IP:** VM ka public IP Angel One mein register karo aur `.env` mein `ANGEL_PUBLIC_IP=<IP>` likho.
+3. **Research:** VM pe `npm run research` chalao. Ye `research/validation_report.json` banata hai, jise gates padhte hain. Report 45 din se purani ho ya strategy code badla ho to dobara chalao. **Abhi ki strategy (breadth-drift-v1) 2 research gates fail karti hai** (t-stat 1.58, aur entry window 15 min khiskane pe edge khatam). Matlab: abhi LIVE mat jao, PAPER chalne do.
+4. **Pehle PAPER chalao:** journal mein kam se kam 30 paper trades, net profit, PF ≥ 1.2 aur max drawdown ≤ 10% chahiye.
+5. **Alerts:** `ALERT_WEBHOOK_URL` set karo (Telegram/Slack/Discord), taaki trade, error ya kill switch ki khabar phone pe aaye.
+6. **Drill:** LIVE se pehle PAPER position pe ek baar **Kill Switch** dabao: position band honi chahiye, aur release karne tak bot arm nahi hona chahiye.
+
+LIVE ke pehle 10 trades RMS capital ke 25% pe size hote hain, phir 30 trades tak 50%, uske baad poora.

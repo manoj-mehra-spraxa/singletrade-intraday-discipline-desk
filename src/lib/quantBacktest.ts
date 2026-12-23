@@ -9,6 +9,7 @@ import {
   estimateNseMisCharges,
 } from './botEngine.ts';
 import {
+  DRIFT_PARAMS,
   computeMarketBreadth,
   computePerformanceMetrics,
   computeVolatilityAdjustedRiskPct,
@@ -21,10 +22,12 @@ import type {
   BacktestMetrics,
   CandleBar,
   CostSensitivityRow,
+  DriftParams,
   JournalEntry,
   MarketRegime,
   MonteCarloReport,
   RegimeBreakdownRow,
+  RobustnessRow,
   TradeDirection,
   WalkForwardReport,
 } from './types.ts';
@@ -254,6 +257,7 @@ export function simulateDatasetDetailed(params: {
   startingCapital?: number;
   slippageBps?: number;
   feeModel?: FeeModelKind;
+  driftParams?: DriftParams;
 }): { metrics: BacktestMetrics; records: BacktestTradeRecord[] } {
   const {
     dataset,
@@ -261,6 +265,7 @@ export function simulateDatasetDetailed(params: {
     startingCapital = 200_000,
     slippageBps = 3,
     feeModel = 'NSE_MIS',
+    driftParams = DRIFT_PARAMS,
   } = params;
   const slip = slippageBps / 10_000;
   const feesFn = feeModel === 'NSE_MIS' ? estimateNseMisCharges : botCharges;
@@ -282,7 +287,10 @@ export function simulateDatasetDetailed(params: {
 
       const breadth =
         engine === 'QUANT_V2'
-          ? computeMarketBreadth(day.stocks.map((s) => s.candles.slice(0, barIdx + 1)))
+          ? computeMarketBreadth(
+              day.stocks.map((s) => s.candles.slice(0, barIdx + 1)),
+              driftParams.breadthPct
+            )
           : undefined;
 
       const candidates: Array<{
@@ -316,7 +324,7 @@ export function simulateDatasetDetailed(params: {
             break; // Legacy first-match
           }
         } else {
-          const sig = detectQuantSignal(window, istMin, breadth);
+          const sig = detectQuantSignal(window, istMin, breadth, driftParams);
           if (sig.hasSignal && sig.direction && sig.suggestedSl !== null) {
             const regime = sig.regime?.regime ?? 'TREND_EXPANSION';
             const riskPct = computeVolatilityAdjustedRiskPct({
@@ -627,6 +635,39 @@ export function computeRegimeBreakdown(
 }
 
 /**
+ * Re-runs the full period with each tuned parameter nudged one step either way.
+ * A real edge degrades gracefully; a curve-fit one collapses next door.
+ */
+export function runRobustnessSweep(
+  dataset: SimulatedWatchlistDay[],
+  startingCapital = 200_000,
+  base: DriftParams = DRIFT_PARAMS
+): RobustnessRow[] {
+  const shift = (m: number) => ({ windowStartMin: base.windowStartMin + m, windowEndMin: base.windowEndMin + m });
+  const neighbours: Array<[string, Partial<DriftParams>]> = [
+    ['window -15m', shift(-15)],
+    ['window +15m', shift(15)],
+    [`ER ${(base.minEfficiency - 0.05).toFixed(2)}`, { minEfficiency: base.minEfficiency - 0.05 }],
+    [`ER ${(base.minEfficiency + 0.05).toFixed(2)}`, { minEfficiency: base.minEfficiency + 0.05 }],
+    [`RVOL <= ${(base.maxRvol - 0.2).toFixed(1)}`, { maxRvol: base.maxRvol - 0.2 }],
+    [`RVOL <= ${(base.maxRvol + 0.2).toFixed(1)}`, { maxRvol: base.maxRvol + 0.2 }],
+    [`SL ${base.slAtr - 1} ATR`, { slAtr: base.slAtr - 1 }],
+    [`SL ${base.slAtr + 1} ATR`, { slAtr: base.slAtr + 1 }],
+    [`breadth ${Math.round((base.breadthPct - 0.05) * 100)}%`, { breadthPct: base.breadthPct - 0.05 }],
+    [`breadth ${Math.round((base.breadthPct + 0.05) * 100)}%`, { breadthPct: base.breadthPct + 0.05 }],
+  ];
+  return neighbours.map(([label, patch]) => {
+    const m = simulateDatasetDetailed({
+      dataset,
+      engine: 'QUANT_V2',
+      startingCapital,
+      driftParams: { ...base, ...patch },
+    }).metrics;
+    return { label, trades: m.totalTrades, profitFactor: m.profitFactor, netPnlRs: m.netPnlRs };
+  });
+}
+
+/**
  * Evaluates a multi-day dataset (either genuine historical NSE data or synthetic
  * stress data) across In-Sample / Out-of-Sample splits, rolling chronological
  * folds, Monte Carlo bootstrap, regime breakdown, and fee/slippage stress tests.
@@ -759,6 +800,7 @@ export function runWalkForwardOnDataset(
     monteCarlo,
     regimeBreakdown,
     costSensitivity,
+    robustness: runRobustnessSweep(dataset, startingCapital),
   };
 }
 
