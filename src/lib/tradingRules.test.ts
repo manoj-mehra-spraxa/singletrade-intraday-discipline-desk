@@ -138,6 +138,16 @@ test('evaluateCircuitBreakers mirrors bot.py blocked(): tradedToday, 30 paper tr
   assert.equal(status.paperOnlyNextDay, true);
   assert.equal(status.weeklyHalt, true);
   assert.equal(status.tradedToday, true);
+
+  // One paper trade on a later day serves the cooldown; otherwise LIVE would be locked forever.
+  const lastLive = sampleLiveLosses[sampleLiveLosses.length - 1];
+  const afterPaperDay = evaluateCircuitBreakers(
+    [...sampleLiveLosses, { ...lastLive, date: '2026-12-16', mode: 'paper' }],
+    200000,
+    '2026-12-17'
+  );
+  assert.equal(afterPaperDay.consecutiveLiveLosingDays, 2);
+  assert.equal(afterPaperDay.paperOnlyNextDay, false);
   assert.equal(status.liveEligible, false);
 
   // Paper trades below the minimum keep liveEligible false

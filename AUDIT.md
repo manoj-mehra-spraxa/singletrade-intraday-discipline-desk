@@ -57,6 +57,8 @@ validate (see the roadmap). It was deliberately not changed here.
 | A10 | Medium | `executePickedTrade` | A rejected entry order still held the global lock for 60s of polling. | Polling stops on `rejected` / `cancelled`. |
 | A11 | Medium | `smartApiClient.ts` | `X-ClientPublicIP` was hard-coded to `127.0.0.1`. | Read from `ANGEL_PUBLIC_IP`, which is now a LIVE gate. |
 | A12 | Medium | gates | The LIVE gate was 20 paper trades with PF ≥ 1.05. That cannot distinguish an edge from a coin flip, and it ignored research entirely. | Replaced by the gates in §5. They are re-checked on every LIVE arm, not just at the GO LIVE click. |
+| A13 | Critical | `server.ts` `executePickedTrade` | Any error after the LIVE entry order was sent (a network blip while polling for the fill, a failed fill-price lookup) or a crash left a possibly filled position with **no stop and nothing tracking it**: `tradeAttemptedDate` blocked re-arming, and the cycle only ran with an active position. | `session.pendingEntry` is saved before placement. `settleLiveEntry` (normal path and every later cycle, and the kill switch) finds the order by id or tag, cancels any unfilled rest, then adopts the fill with an SL or ends the day flat. If the order's fate is unknown it throws and retries. The position is saved before its SL is sent, so a crash there is repaired by the existing "no slOrderId → re-place stop" step. e2e (6), (7); disabling the recovery makes (6) fail. |
+| A14 | Medium | `tradingRules.ts` `evaluateCircuitBreakers` | "2 losing live days → paper only next day" never cleared: paper trades add no live rows, so the streak never reset and the `risk.breakers` gate locked LIVE for good. | Cleared once a paper trade is logged on a later date than the last live trade. Unit-tested. |
 
 ## 4. Decisions, including what was deliberately not built
 
@@ -103,7 +105,7 @@ loss halts.
 | Suite | Command | Covers |
 |---|---|---|
 | Unit (21) | `npm test` | Sizing, signals, breakers, CSV safety, position step machine, every live gate pass/fail path, capital ramp, reconciliation, order-tag lookup. One test pins the §2 finding: the current strategy fails significance and robustness on the cached data. |
-| End-to-end (5) | `npm run test:e2e` | The real `server.ts` against a fake Angel One broker: (1) position closed outside desk → stop cancelled, journaled; (2) crash mid half-book → stop resized to the broker qty; (3) kill switch with a dropped exit response → exactly one exit, arming blocked; (4) PAPER position from yesterday → closed, dated yesterday; (5) LIVE arm refused while gates fail. |
+| End-to-end (7) | `npm run test:e2e` | The real `server.ts` against a fake Angel One broker: (1) position closed outside desk → stop cancelled, journaled; (2) crash mid half-book → stop resized to the broker qty; (3) kill switch with a dropped exit response → exactly one exit, arming blocked; (4) PAPER position from yesterday → closed, dated yesterday; (5) LIVE arm refused while gates fail; (6) entry filled while the desk lost track → adopted with a stop; (7) unfilled resting entry → cancelled, day ends flat. |
 | Mutation check | manual | Disabling the order-tag lookup makes e2e (3) fail. The test exercises the path it claims to. |
 | Type-check / build | `npm run lint`, `npm run build` | Clean |
 

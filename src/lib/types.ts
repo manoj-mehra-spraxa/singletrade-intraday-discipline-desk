@@ -264,6 +264,23 @@ export interface DeskSessionState {
   tradeAttemptedDate?: string | null; // IST date an entry was attempted; blocks re-arming that day
   autoArmedDate?: string | null; // IST date AUTO_START last armed (or found armed) the bot
   killSwitchReason?: string | null; // set = no arming (manual or AUTO_START) until released
+  // A LIVE entry order sent but not yet settled (filled → position + SL, or flat).
+  // Persisted before placement, so a crash or broker error never orphans a fill without a stop.
+  pendingEntry?: PendingLiveEntry | null;
+}
+
+export interface PendingLiveEntry {
+  date: string;
+  tag: string;
+  orderId: string | null; // null until the broker returns it; the tag finds it either way
+  symbol: string;
+  token: string;
+  side: TradeDirection;
+  qty: number;
+  sl: number;
+  limitPrice: number;
+  capital: number;
+  reason: string;
 }
 
 export interface PerformanceMetrics {

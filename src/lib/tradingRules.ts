@@ -256,7 +256,11 @@ export function evaluateCircuitBreakers(
   const weeklyLivePnlPct = (weeklyLivePnlRs / safeCap) * 100;
   const monthlyLivePnlPct = (monthlyLivePnlRs / safeCap) * 100;
 
-  const paperOnlyNextDay = consecutiveLiveLosingDays >= 2;
+  // Served by one paper day: paper trades add no live rows, so without this the
+  // streak could never reset and LIVE would stay locked for good.
+  const lastLiveDate = liveEntries[liveEntries.length - 1]?.date ?? '';
+  const paperDayServed = sorted.some((e) => e.mode === 'paper' && e.date > lastLiveDate);
+  const paperOnlyNextDay = consecutiveLiveLosingDays >= 2 && !paperDayServed;
   const weeklyHalt = capital > 0 && weeklyLivePnlRs <= -0.06 * capital;
   const monthlyHalt = capital > 0 && monthlyLivePnlRs <= -0.10 * capital;
 

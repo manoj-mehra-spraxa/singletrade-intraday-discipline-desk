@@ -45,7 +45,7 @@ function fakeBroker() {
       if (url.endsWith('/getPosition')) return ok(res, state.positions);
       if (url.endsWith('/cancelOrder')) {
         const o = state.orders.find((x) => x.orderid === b.orderid);
-        if (!o || o.orderstatus !== 'trigger pending') {
+        if (!o || !['trigger pending', 'open'].includes(o.orderstatus)) {
           return res.end(JSON.stringify({ status: false, message: 'Order not cancellable' }));
         }
         o.orderstatus = 'cancelled';
@@ -281,6 +281,57 @@ test('arming in LIVE is refused while any live gate fails', async () => {
       const state = await (await fetch(`${url}/api/state`)).json();
       assert.equal(state.liveGates.allPassed, false);
       assert.equal(state.session.autoRunning, false);
+    }
+  );
+});
+
+const pendingEntry = (orderId: string | null) => ({
+  date: getTodayIstDateString(), tag: `ST${getTodayIstDateString().replace(/-/g, '').slice(2)}E`, orderId,
+  symbol: 'SBIN-EQ', token: '3045', side: 'BUY', qty: 40, sl: 780, limitPrice: 801.6, capital: 200_000, reason: 'test',
+});
+const entryOrder = (status: string, filled: number): FakeOrder => ({
+  orderid: '950', orderstatus: status, ordertype: 'LIMIT', transactiontype: 'BUY', quantity: 40,
+  averageprice: filled ? 800 : 0, filledshares: filled, ordertag: pendingEntry(null).tag, symboltoken: '3045',
+});
+
+test('entry filled but the desk lost track of it (error/crash mid-entry): position adopted, stop placed for the fill', async () => {
+  await withDesk(
+    (broker, dataDir) => {
+      // Placement response was lost (orderId null); the broker filled it anyway.
+      broker.orders.push(entryOrder('complete', 40));
+      broker.positions = [{ tradingsymbol: 'SBIN-EQ', symboltoken: '3045', producttype: 'INTRADAY', netqty: 40 }];
+      seedState(dataDir, { mode: 'LIVE', botStatus: 'ERROR', pendingEntry: pendingEntry(null) });
+    },
+    async ({ dataDir, broker, logs }) => {
+      const sl = await waitFor(
+        () => broker.orders.find((o) => o.ordertype === 'STOPLOSS_MARKET'),
+        15_000,
+        'stop for the orphaned fill',
+        logs
+      );
+      assert.equal(sl.quantity, 40);
+      assert.equal(sl.transactiontype, 'SELL');
+      assert.equal(broker.orders.filter((o) => o.ordertype === 'LIMIT').length, 1, 'no second entry');
+      const s = await waitFor(() => (session(dataDir).pendingEntry === null ? session(dataDir) : null), 5_000, 'pending cleared', logs);
+      // Before 15:10 IST it is now managed; after, the desk may already have squared it off.
+      if (s.activePosition) assert.equal(s.activePosition.entryPrice, 800);
+      else assert.equal(journalRows(dataDir).length, 1);
+    }
+  );
+});
+
+test('unfilled entry left resting after an error is cancelled and the day ends flat', async () => {
+  await withDesk(
+    (broker, dataDir) => {
+      broker.orders.push(entryOrder('open', 0));
+      seedState(dataDir, { mode: 'LIVE', botStatus: 'ERROR', pendingEntry: pendingEntry('950') });
+    },
+    async ({ dataDir, broker, logs }) => {
+      await waitFor(() => session(dataDir).pendingEntry === null, 15_000, 'pending cleared', logs);
+      assert.equal(broker.orders[0].orderstatus, 'cancelled');
+      assert.equal(broker.orders.length, 1, 'no stop or exit for a position that never existed');
+      assert.equal(session(dataDir).activePosition, null);
+      assert.equal(session(dataDir).botStatus, 'DONE_TODAY');
     }
   );
 });

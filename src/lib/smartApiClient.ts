@@ -333,13 +333,6 @@ export async function getSmartApiOrder(
   return rows.find((o) => o.orderid === orderId) ?? null;
 }
 
-export async function getSmartApiOrderStatus(
-  jwtToken: string,
-  orderId: string
-): Promise<string | null> {
-  return (await getSmartApiOrder(jwtToken, orderId))?.orderstatus ?? null;
-}
-
 export async function getSmartApiFillPrice(
   jwtToken: string,
   orderId: string,

@@ -44,7 +44,6 @@ import {
   findLiveOrderByTag,
   getSmartApiFillPrice,
   getSmartApiOrder,
-  getSmartApiOrderStatus,
   loginSmartApi,
   placeSmartApiOrder,
   setJwtRefresher,
@@ -70,6 +69,7 @@ import type {
   JournalEntry,
   LiveGateReport,
   OutcomeStatus,
+  PendingLiveEntry,
   SmartApiStatus,
   TradeDirection,
   ValidationArtifact,
@@ -493,7 +493,6 @@ async function executePickedTrade(params: {
   }
   const isLive = store.session.mode === 'LIVE';
   const d = side === 'BUY' ? 1 : -1;
-  const exitSide: TradeDirection = side === 'BUY' ? 'SELL' : 'BUY';
   const ltpOf = () =>
     fetchSmartApiLtp(jwtToken, {
       exchange: 'NSE',
@@ -522,7 +521,7 @@ async function executePickedTrade(params: {
     return false;
   }
 
-  let qty = botSize({
+  const qty = botSize({
     capital,
     entry: px,
     sl,
@@ -539,89 +538,161 @@ async function executePickedTrade(params: {
   }
 
   const limitPrice = computeMarketableLimitPrice(px, side);
-  let entryOrderId = 'PAPER';
-  let actualEntry = px;
   const entryTag = entryOrderTag(store.session.date);
 
-  if (isLive) {
-    // The broker is the source of truth, not our state file (which can be lost or stale).
-    const strays = await strayBrokerPositions(jwtToken);
-    const priorEntry = findLiveOrderByTag(await fetchSmartApiOrderBook(jwtToken), entryTag);
-    if (strays.length > 0 || priorEntry) {
-      store.session.autoRunning = false;
-      store.session.botStatus = 'BLOCKED';
-      store.session.botStatusMessage = priorEntry
-        ? `Today's entry order already exists at the broker (${priorEntry.orderid}, ${priorEntry.orderstatus}). Not placing a second one.`
-        : `Broker shows open positions the desk does not own (${strays.join(', ')}). Close or reconcile them before the bot trades.`;
-      saveStore(store);
-      notify(store.session.botStatusMessage);
-      return true;
-    }
+  if (!isLive) {
+    store.session.tradeAttemptedDate = store.session.date;
+    await openPosition(store, jwtToken, {
+      mode: 'PAPER', symbol: candidate.symbol, token, side, qty, fillPx: px, sl,
+      limitPrice, capital, reason, entryOrderId: 'PAPER',
+    });
+    return true;
   }
 
-  // The attempt counts for the day even if the order never fills.
+  // The broker is the source of truth, not our state file (which can be lost or stale).
+  const strays = await strayBrokerPositions(jwtToken);
+  const priorEntry = findLiveOrderByTag(await fetchSmartApiOrderBook(jwtToken), entryTag);
+  if (strays.length > 0 || priorEntry) {
+    store.session.autoRunning = false;
+    store.session.botStatus = 'BLOCKED';
+    store.session.botStatusMessage = priorEntry
+      ? `Today's entry order already exists at the broker (${priorEntry.orderid}, ${priorEntry.orderstatus}). Not placing a second one.`
+      : `Broker shows open positions the desk does not own (${strays.join(', ')}). Close or reconcile them before the bot trades.`;
+    saveStore(store);
+    notify(store.session.botStatusMessage);
+    return true;
+  }
+
+  // Persist the attempt before the order exists: the day's trade counts even if it
+  // never fills, and if anything below throws (or the process dies) the next cycle
+  // settles the order by its tag instead of leaving a fill with no stop.
   store.session.tradeAttemptedDate = store.session.date;
+  const pending: PendingLiveEntry = {
+    date: store.session.date, tag: entryTag, orderId: null, symbol: candidate.symbol, token,
+    side, qty, sl, limitPrice, capital, reason,
+  };
+  store.session.pendingEntry = pending;
   saveStore(store);
 
-  if (isLive) {
-    entryOrderId = await placeSmartApiOrder(jwtToken, {
-      exchange: 'NSE',
-      tradingsymbol: candidate.symbol,
-      symboltoken: token,
-      transactiontype: side,
-      ordertype: 'LIMIT',
-      quantity: qty,
-      price: limitPrice,
-      ordertag: entryTag,
-    });
+  pending.orderId = await placeSmartApiOrder(jwtToken, {
+    exchange: 'NSE',
+    tradingsymbol: candidate.symbol,
+    symboltoken: token,
+    transactiontype: side,
+    ordertype: 'LIMIT',
+    quantity: qty,
+    price: limitPrice,
+    ordertag: entryTag,
+  });
+  saveStore(store);
+  await settleLiveEntry(store, jwtToken, 12);
+  return true;
+}
 
-    let filled = false;
-    for (let i = 0; i < 12; i++) {
-      const status = String((await getSmartApiOrderStatus(jwtToken, entryOrderId)) || '').toLowerCase();
-      if (status === 'complete') {
-        filled = true;
-        break;
-      }
-      if (status === 'rejected' || status === 'cancelled') break; // no point waiting 60s
-      await sleep(5000);
+const TERMINAL_ORDER_STATUSES = ['complete', 'rejected', 'cancelled'];
+const orderStatusOf = (row: { orderstatus?: string } | null) => String(row?.orderstatus || '').toLowerCase();
+
+/**
+ * Resolves session.pendingEntry: waits up to `polls` × 5s for a fill, cancels the
+ * rest, then opens the position (with its exchange SL) for whatever filled, or ends
+ * the day flat. Throws, leaving pendingEntry for the next cycle, whenever the
+ * order's fate is still unknown.
+ */
+async function settleLiveEntry(store: PersistedServerStore, jwtToken: string, polls: number): Promise<void> {
+  const pe = store.session.pendingEntry;
+  if (!pe) return;
+  if (pe.date !== getTodayIstDateString()) {
+    store.session.pendingEntry = null;
+    saveStore(store);
+    notify(`Unsettled ${pe.symbol} entry from ${pe.date} dropped (MIS is squared off by the broker). Verify the contract note.`);
+    return;
+  }
+
+  const findRow = async () =>
+    (await fetchSmartApiOrderBook(jwtToken)).find(
+      (o) => (pe.orderId !== null && o.orderid === pe.orderId) || o.ordertag === pe.tag
+    ) ?? null;
+
+  let row = await findRow();
+  if (!row) {
+    if (pe.orderId !== null) {
+      throw new Error(`Entry order ${pe.orderId} (${pe.symbol}) is missing from the broker order book. Check the broker.`);
     }
-
-    if (filled) {
-      actualEntry = await getSmartApiFillPrice(jwtToken, entryOrderId, ltpOf);
-    } else {
-      try {
-        await cancelSmartApiOrder(jwtToken, entryOrderId, 'NORMAL');
-      } catch (cancelErr) {
-        console.error('Cancel error after entry timeout:', cancelErr);
-      }
-      // It may have filled, fully or partly, between the last poll and the cancel.
-      const row = await getSmartApiOrder(jwtToken, entryOrderId);
-      const filledQty = Math.floor(Number(row?.filledshares ?? 0));
-      if (!(filledQty > 0)) {
-        store.session.autoRunning = false;
-        store.session.botStatus = 'DONE_TODAY';
-        store.session.botStatusMessage = `Entry LIMIT order ${entryOrderId} not filled within 60s. Cancelled. Done for today.`;
-        saveStore(store);
-        return true;
-      }
-      qty = filledQty;
-      const avg = Number(row?.averageprice ?? 0);
-      actualEntry = Number.isFinite(avg) && avg > 0 ? avg : await ltpOf();
+    // Never reached the broker (placement failed and the tag lookup found nothing).
+    store.session.pendingEntry = null;
+    store.session.autoRunning = false;
+    store.session.botStatus = 'DONE_TODAY';
+    store.session.botStatusMessage = `Entry order for ${pe.symbol} was not placed. Done for today.`;
+    saveStore(store);
+    return;
+  }
+  for (let i = 0; i < polls && !TERMINAL_ORDER_STATUSES.includes(orderStatusOf(row)); i++) {
+    await sleep(5000);
+    row = (await findRow()) ?? row;
+  }
+  if (!TERMINAL_ORDER_STATUSES.includes(orderStatusOf(row))) {
+    try {
+      await cancelSmartApiOrder(jwtToken, row.orderid, 'NORMAL');
+    } catch (cancelErr) {
+      console.error('Cancel error on unfilled entry:', cancelErr);
+    }
+    // It may have filled, fully or partly, between the last poll and the cancel.
+    row = (await findRow()) ?? row;
+    if (!TERMINAL_ORDER_STATUSES.includes(orderStatusOf(row))) {
+      throw new Error(`Entry order ${row.orderid} (${pe.symbol}) still ${orderStatusOf(row) || 'unknown'} after cancel; retrying.`);
     }
   }
 
-  const t1 = botTick(actualEntry + (d * BOT_T1_PCT * capital) / qty);
-  const t2 = botTick(actualEntry + (d * BOT_T2_PCT * capital) / qty);
+  const filledShares = Math.floor(Number(row.filledshares ?? 0));
+  const filledQty = filledShares > 0 ? filledShares : orderStatusOf(row) === 'complete' ? pe.qty : 0;
+  if (filledQty <= 0) {
+    store.session.pendingEntry = null;
+    store.session.autoRunning = false;
+    store.session.botStatus = 'DONE_TODAY';
+    store.session.botStatusMessage = `Entry LIMIT order ${row.orderid} ${orderStatusOf(row)} with no fill. Done for today.`;
+    saveStore(store);
+    return;
+  }
+  const avg = Number(row.averageprice ?? 0);
+  const fillPx =
+    Number.isFinite(avg) && avg > 0
+      ? avg
+      : await fetchSmartApiLtp(jwtToken, { exchange: 'NSE', tradingsymbol: pe.symbol, symboltoken: pe.token });
+  await openPosition(store, jwtToken, {
+    mode: 'LIVE', symbol: pe.symbol, token: pe.token, side: pe.side, qty: filledQty, fillPx, sl: pe.sl,
+    limitPrice: pe.limitPrice, capital: pe.capital, reason: pe.reason, entryOrderId: row.orderid,
+  });
+}
+
+/**
+ * Records a filled entry as the active position, then (LIVE) places its exchange SL.
+ * The position is saved before the SL is sent, so a crash in between is repaired by
+ * the next poll (no slOrderId → stop re-placed). SL rejected → market exit + journal.
+ */
+async function openPosition(
+  store: PersistedServerStore,
+  jwtToken: string,
+  p: {
+    mode: 'PAPER' | 'LIVE'; symbol: string; token: string; side: TradeDirection; qty: number;
+    fillPx: number; sl: number; limitPrice: number; capital: number; reason: string; entryOrderId: string;
+  }
+): Promise<void> {
+  const { symbol, token, side, qty, fillPx, sl, capital } = p;
+  const isLive = p.mode === 'LIVE';
+  const d = side === 'BUY' ? 1 : -1;
+  const exitSide: TradeDirection = side === 'BUY' ? 'SELL' : 'BUY';
+  const t1 = botTick(fillPx + (d * BOT_T1_PCT * capital) / qty);
+  const t2 = botTick(fillPx + (d * BOT_T2_PCT * capital) / qty);
   const nowIst = formatIstMinutes(getCurrentIstMinutes());
   const position: ActivePosition = {
     id: `pos-${Date.now()}`,
-    symbol: candidate.symbol,
+    symbol,
     token,
     exchange: 'NSE',
     direction: side,
-    mode: store.session.mode,
-    entryPrice: Number(actualEntry.toFixed(2)),
-    marketableLimitPrice: limitPrice,
+    mode: p.mode,
+    entryPrice: Number(fillPx.toFixed(2)),
+    marketableLimitPrice: p.limitPrice,
     initialQty: qty,
     remainingQty: qty,
     initialSl: sl,
@@ -630,29 +701,33 @@ async function executePickedTrade(params: {
     target10Price: t2,
     halfBooked: false,
     bookedPnlRupees: 0,
-    chargesEstimate: Number(botCharges(2 * qty * actualEntry).toFixed(2)),
+    chargesEstimate: Number(botCharges(2 * qty * fillPx).toFixed(2)),
     capitalAtEntry: capital,
-    entryOrderId,
+    entryOrderId: p.entryOrderId,
     slOrderId: isLive ? '' : 'PAPER-SLM',
     slOrderStatus: 'ACTIVE_EXCHANGE',
     openedAtIst: nowIst,
-    reason,
-    lastLtp: actualEntry,
+    reason: p.reason,
+    lastLtp: fillPx,
     events: [
       {
         timeIst: nowIst,
         type: 'ENTRY_FILL',
-        message: `${isLive ? 'LIVE orderBook() fill' : 'PAPER live LTP'}: ${side} ${qty} ${candidate.symbol} @ ₹${actualEntry.toFixed(2)} (limit cap ₹${limitPrice.toFixed(2)}).`,
-        price: actualEntry,
+        message: `${isLive ? 'LIVE orderBook() fill' : 'PAPER live LTP'}: ${side} ${qty} ${symbol} @ ₹${fillPx.toFixed(2)} (limit cap ₹${p.limitPrice.toFixed(2)}).`,
+        price: fillPx,
       },
     ],
   };
+  store.session.activePosition = position;
+  store.session.pendingEntry = null;
+  store.session.selectedSymbol = symbol;
+  saveStore(store);
 
   if (isLive) {
     try {
       position.slOrderId = await placeSmartApiOrder(jwtToken, {
         exchange: 'NSE',
-        tradingsymbol: candidate.symbol,
+        tradingsymbol: symbol,
         symboltoken: token,
         transactiontype: exitSide,
         ordertype: 'STOPLOSS_MARKET',
@@ -663,26 +738,27 @@ async function executePickedTrade(params: {
     } catch (slErr) {
       // Rule 4: SL failed -> immediate market exit. Journaled, so the loss limits
       // and the one-trade rule see it.
-      const slMsg = slErr instanceof Error ? slErr.message : 'rejected';
+      const slMsg = errorMessage(slErr) || 'rejected';
       position.slOrderStatus = 'REJECTED_EXITED';
-      store.session.activePosition = position;
       saveStore(store);
       let exitPx: number;
       try {
         const exitOid = await placeSmartApiOrder(jwtToken, {
           exchange: 'NSE',
-          tradingsymbol: candidate.symbol,
+          tradingsymbol: symbol,
           symboltoken: token,
           transactiontype: exitSide,
           ordertype: 'MARKET',
           quantity: qty,
           ordertag: orderTag('X'),
         });
-        exitPx = await getSmartApiFillPrice(jwtToken, exitOid, ltpOf);
+        exitPx = await getSmartApiFillPrice(jwtToken, exitOid, () =>
+          fetchSmartApiLtp(jwtToken, { exchange: 'NSE', tradingsymbol: symbol, symboltoken: token })
+        );
       } catch (exitErr) {
-        // Position stays active, so the loop keeps managing it on LTP.
+        // Position stays active, so the loop keeps managing it (and retries the stop).
         throw new Error(
-          `SL rejected (${slMsg}) AND market exit failed (${exitErr instanceof Error ? exitErr.message : 'error'}). ${candidate.symbol} x${qty} is OPEN without an exchange SL: exit at the broker now.`
+          `SL rejected (${slMsg}) AND market exit failed (${errorMessage(exitErr)}). ${symbol} x${qty} is OPEN without an exchange SL: exit at the broker now.`
         );
       }
       closePositionToJournal({
@@ -697,7 +773,7 @@ async function executePickedTrade(params: {
       store.session.botStatus = 'ERROR';
       store.session.botStatusMessage = `SL order failed (${slMsg}). Exited at market @ ₹${exitPx.toFixed(2)} and journaled.`;
       saveStore(store);
-      return true;
+      return;
     }
   }
 
@@ -707,13 +783,10 @@ async function executePickedTrade(params: {
     message: `STOPLOSS_MARKET placed at ₹${sl.toFixed(2)} (${position.slOrderId}).`,
     price: sl,
   });
-  store.session.activePosition = position;
-  store.session.selectedSymbol = candidate.symbol;
   store.session.botStatus = 'IN_POSITION';
-  store.session.botStatusMessage = `Monitoring ${side} ${candidate.symbol} x${qty} every 15s (Entry ₹${actualEntry.toFixed(2)}, SL ₹${sl.toFixed(2)}, T1 ₹${t1.toFixed(2)}, T2 ₹${t2.toFixed(2)}).`;
+  store.session.botStatusMessage = `Monitoring ${side} ${symbol} x${qty} every 15s (Entry ₹${fillPx.toFixed(2)}, SL ₹${sl.toFixed(2)}, T1 ₹${t1.toFixed(2)}, T2 ₹${t2.toFixed(2)}).`;
   saveStore(store);
-  notify(`${position.mode} ${side} ${candidate.symbol} x${qty} @ ₹${actualEntry.toFixed(2)}, SL ₹${sl.toFixed(2)}.`);
-  return true;
+  notify(`${p.mode} ${side} ${symbol} x${qty} @ ₹${fillPx.toFixed(2)}, SL ₹${sl.toFixed(2)}.`);
 }
 
 async function scanWatchlistLive(params: {
@@ -1291,7 +1364,7 @@ async function runAutoBackgroundCycle(): Promise<void> {
 
 async function autoCycleLocked(): Promise<void> {
   const store = loadStore();
-  if (!store.session.autoRunning && !store.session.activePosition) {
+  if (!store.session.autoRunning && !store.session.activePosition && !store.session.pendingEntry) {
     return;
   }
 
@@ -1308,6 +1381,12 @@ async function autoCycleLocked(): Promise<void> {
   try {
     const tokens = await ensureSmartApiSession();
     const journal = loadJournal();
+
+    // An entry order whose fill was never settled (error or crash mid-entry).
+    if (store.session.pendingEntry) {
+      await settleLiveEntry(store, tokens.jwtToken, 0);
+      return;
+    }
 
     if (store.session.activePosition) {
       if (Date.now() - lastPositionPollAtMs < 15_000) return;
@@ -1874,6 +1953,19 @@ async function startServer() {
     saveStore(store);
     notify(`KILL SWITCH engaged: ${why}`);
 
+    if (store.session.activePosition || store.session.pendingEntry) {
+      try {
+        const tokens = await ensureSmartApiSession();
+        await settleLiveEntry(store, tokens.jwtToken, 0);
+      } catch (err) {
+        const msg = `Kill switch engaged but the pending entry order could not be settled (${errorMessage(err)}). Check the broker now.`;
+        store.session.botStatusMessage = msg;
+        saveStore(store);
+        notify(msg);
+        res.status(502).json({ error: msg });
+        return;
+      }
+    }
     if (store.session.activePosition) {
       try {
         const tokens = await ensureSmartApiSession();
