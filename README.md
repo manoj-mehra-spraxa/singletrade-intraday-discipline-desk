@@ -44,5 +44,10 @@ Everything is stored in `data/` (gitignored):
 
 - `npm test`: unit tests for sizing, signals, circuit breakers and the journal CSV.
 - `npm run lint`: TypeScript type check.
+- `npm run research`: backtest on the cached 5-min data in `research/`, writes the report the LIVE gates read.
+  `npm run research:angel` first replaces that cache with a year of 5-min candles from Angel One
+  (needs the `ANGEL_*` keys in `.env`; `-- --angel=DAYS` for another length).
+  The current parameters were tuned on 2026-09-18 → 2026-12-16. For a fair test use only data
+  the strategy has not seen: `npm run research:angel -- --before=2026-09-18`.
 
 Known review findings and their status are in [REVIEW.md](REVIEW.md).

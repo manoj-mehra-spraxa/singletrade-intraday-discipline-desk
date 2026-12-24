@@ -17,6 +17,8 @@ import {
   passesPreExecutionSlippageGuard,
 } from './quantEngine.ts';
 import {
+  angelCandlesToResearchBars,
+  historyChunks,
   buildHistoricalDaysFromRawMap,
   runMonteCarloSimulation,
   runWalkForwardOnDataset,
@@ -231,4 +233,24 @@ test('Bias-free Walk-Forward Validation passes on genuine 60-day NSE data (when 
   assert.ok(fallbackReport.outOfSampleQuant.profitFactor >= fallbackReport.outOfSampleBaseline.profitFactor);
   assert.ok(fallbackReport.outOfSampleQuant.maxDrawdownPct <= fallbackReport.outOfSampleBaseline.maxDrawdownPct);
   assert.ok(fallbackReport.outOfSampleQuant.sharpeRatio > fallbackReport.outOfSampleBaseline.sharpeRatio);
+});
+
+test('Angel history: ≤100-day non-overlapping chunks, and candles parsed to session bars', () => {
+  const chunks = historyChunks('2026-01-01', '2026-12-23');
+  assert.deepEqual(chunks[0], ['2026-01-01', '2026-04-10']);
+  assert.equal(chunks[chunks.length - 1][1], '2026-12-23');
+  for (let i = 1; i < chunks.length; i++) {
+    assert.equal(Date.parse(chunks[i][0]) - Date.parse(chunks[i - 1][1]), 86_400_000, 'no gap, no overlap');
+  }
+  assert.deepEqual(historyChunks('2026-12-23', '2026-12-23'), [['2026-12-23', '2026-12-23']]);
+
+  const bars = angelCandlesToResearchBars([
+    ['2026-12-23T09:20:00+05:30', 101, 102, 100, 101.5, 900.4],
+    ['2026-12-23T09:15:00+05:30', 100, 101, 99, 100.5, 1000],
+    ['2026-12-23T09:15:00+05:30', 100, 101, 99, 100.5, 1000], // overlapping chunk repeat
+    ['2026-12-23T15:30:00+05:30', 1, 1, 1, 1, 1], // closing auction, not a session bar
+    ['bad', 1, 1, 1, 1, 1],
+  ]);
+  assert.deepEqual(bars.map((b) => b.time), ['09:15', '09:20']);
+  assert.deepEqual(bars[1], { date: '2026-12-23', time: '09:20', minutes: 560, open: 101, high: 102, low: 100, close: 101.5, volume: 900 });
 });

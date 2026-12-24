@@ -195,6 +195,52 @@ export function generateSyntheticMarketDataset(
  * Groups raw symbol-keyed historical bar records into chronologically sorted
  * `SimulatedWatchlistDay[]` sessions with precomputed VWAP/EMA indicators.
  */
+export type ResearchBar = {
+  date: string;
+  time: string;
+  minutes: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+};
+
+/**
+ * Splits [fromDate, toDate] (IST YYYY-MM-DD, inclusive) into non-overlapping
+ * windows of at most maxDays calendar days: Angel getCandleData serves at most
+ * 100 days of FIVE_MINUTE data per request.
+ */
+export function historyChunks(fromDate: string, toDate: string, maxDays = 100): Array<[string, string]> {
+  const day = 86_400_000;
+  const end = Date.parse(`${toDate}T00:00:00Z`);
+  const chunks: Array<[string, string]> = [];
+  for (let start = Date.parse(`${fromDate}T00:00:00Z`); start <= end; start += maxDays * day) {
+    const last = Math.min(start + (maxDays - 1) * day, end);
+    chunks.push([new Date(start).toISOString().slice(0, 10), new Date(last).toISOString().slice(0, 10)]);
+  }
+  return chunks;
+}
+
+/** Angel candles ["2026-12-23T09:15:00+05:30", o, h, l, c, v] → regular-session research bars, oldest first, deduped. */
+export function angelCandlesToResearchBars(
+  raw: Array<[string, number, number, number, number, number]>
+): ResearchBar[] {
+  const byTs = new Map<string, ResearchBar>();
+  for (const [ts, o, h, l, c, v] of raw) {
+    const date = ts.slice(0, 10);
+    const time = ts.slice(11, 16);
+    const [hh, mm] = time.split(':').map(Number);
+    const minutes = hh * 60 + mm;
+    const values = [o, h, l, c, v].map(Number);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(minutes) || values.some((x) => !Number.isFinite(x))) continue;
+    if (minutes < 9 * 60 + 15 || minutes > 15 * 60 + 25) continue;
+    const [open, high, low, close, volume] = values;
+    byTs.set(`${date} ${time}`, { date, time, minutes, open, high, low, close, volume: Math.round(volume) });
+  }
+  return [...byTs.values()].sort((a, b) => a.date.localeCompare(b.date) || a.minutes - b.minutes);
+}
+
 export function buildHistoricalDaysFromRawMap(
   rawBySymbol: Record<
     string,
