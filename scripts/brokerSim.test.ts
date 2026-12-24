@@ -29,6 +29,7 @@ function fakeBroker() {
     orders: [] as FakeOrder[],
     positions: [] as Array<{ tradingsymbol: string; symboltoken: string; producttype: string; netqty: number }>,
     dropNextMarketResponse: false,
+    rmsNet: '200000',
   };
   const ok = (res: http.ServerResponse, data: unknown) => res.end(JSON.stringify({ status: true, data }));
   const server = http.createServer((req, res) => {
@@ -38,7 +39,7 @@ function fakeBroker() {
       const b = body ? JSON.parse(body) : {};
       const url = req.url ?? '';
       if (url.endsWith('/loginByPassword')) return ok(res, { jwtToken: 'jwt', refreshToken: 'r', feedToken: 'f' });
-      if (url.endsWith('/getRMS')) return ok(res, { net: '200000' });
+      if (url.endsWith('/getRMS')) return ok(res, { net: state.rmsNet });
       if (url.endsWith('/getLtpData')) return ok(res, { ltp: state.ltp });
       if (url.endsWith('/getCandleData')) return ok(res, []);
       if (url.endsWith('/getOrderBook')) return ok(res, state.orders);
@@ -119,7 +120,7 @@ function seedState(dataDir: string, session: Record<string, unknown>) {
   fs.writeFileSync(path.join(dataDir, 'agent_state.json'), JSON.stringify({ session: { ...base, ...session }, watchlist: [] }));
 }
 
-async function startDesk(dataDir: string, brokerUrl: string): Promise<{ url: string; child: ChildProcess; logs: string[] }> {
+async function startDesk(dataDir: string, brokerUrl: string, extraEnv: Record<string, string> = {}): Promise<{ url: string; child: ChildProcess; logs: string[] }> {
   const port = await freePort();
   const logs: string[] = [];
   const child = spawn(path.resolve('node_modules/.bin/tsx'), ['server.ts'], {
@@ -127,7 +128,7 @@ async function startDesk(dataDir: string, brokerUrl: string): Promise<{ url: str
       ...process.env, NODE_ENV: 'production', HOST: '127.0.0.1', PORT: String(port), DATA_DIR: dataDir,
       SMARTAPI_BASE_URL: brokerUrl, ANGEL_API_KEY: 'k', ANGEL_CLIENT_ID: 'c', ANGEL_PIN: '1',
       ANGEL_TOTP_SECRET: 'JBSWY3DPEHPK3PXP', AUTO_START: 'false', DESK_PASSWORD: '', ALERT_WEBHOOK_URL: '',
-      ANGEL_ORDER_TYPES_CONFIRMED: '', ANGEL_PUBLIC_IP: '',
+      ANGEL_ORDER_TYPES_CONFIRMED: '', ANGEL_PUBLIC_IP: '', PAPER_CAPITAL: '', ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -163,14 +164,15 @@ const session = (dataDir: string) =>
 
 async function withDesk(
   seed: (broker: ReturnType<typeof fakeBroker>['state'], dataDir: string) => void,
-  run: (ctx: { url: string; dataDir: string; broker: ReturnType<typeof fakeBroker>['state']; logs: string[] }) => Promise<void>
+  run: (ctx: { url: string; dataDir: string; broker: ReturnType<typeof fakeBroker>['state']; logs: string[] }) => Promise<void>,
+  extraEnv: Record<string, string> = {}
 ) {
   const { state, server } = fakeBroker();
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const brokerUrl = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'singletrade-e2e-'));
   seed(state, dataDir);
-  const desk = await startDesk(dataDir, brokerUrl);
+  const desk = await startDesk(dataDir, brokerUrl, extraEnv);
   try {
     await run({ url: desk.url, dataDir, broker: state, logs: desk.logs });
   } finally {
@@ -333,5 +335,28 @@ test('unfilled entry left resting after an error is cancelled and the day ends f
       assert.equal(session(dataDir).activePosition, null);
       assert.equal(session(dataDir).botStatus, 'DONE_TODAY');
     }
+  );
+});
+
+test('PAPER arms on PAPER_CAPITAL with ₹0 in the Angel One account; LIVE still uses the real balance', async () => {
+  await withDesk(
+    (broker, dataDir) => {
+      broker.rmsNet = '0';
+      seedState(dataDir, { botStatus: 'IDLE', capital: null });
+    },
+    async ({ url, broker }) => {
+      const arm = await fetch(`${url}/api/bot/start`, { method: 'POST' });
+      assert.equal(arm.status, 200, await arm.clone().text());
+      assert.equal((await arm.json()).session.capital, 150_000);
+
+      const live = await fetch(`${url}/api/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestedMode: 'LIVE', confirmationText: 'GO LIVE' }),
+      });
+      assert.equal(live.status, 502, 'LIVE reads the real (empty) balance');
+      assert.equal(broker.orders.length, 0);
+    },
+    { PAPER_CAPITAL: '150000' }
   );
 });

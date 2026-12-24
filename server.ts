@@ -153,6 +153,22 @@ function computeLiveGates(store: PersistedServerStore, journal: JournalEntry[]):
   });
 }
 
+/**
+ * Capital trades are sized on. PAPER uses PAPER_CAPITAL when set, so paper trading
+ * works with ₹0 in the account; LIVE always uses the real Angel One balance.
+ */
+async function fetchTradingCapital(jwtToken: string, mode: DeskSessionState['mode']): Promise<number> {
+  const paperCapital = process.env.PAPER_CAPITAL?.trim();
+  if (mode === 'PAPER' && paperCapital) {
+    const value = Number(paperCapital);
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(`PAPER_CAPITAL must be a positive number of rupees, got "${paperCapital}".`);
+    }
+    return value;
+  }
+  return fetchSmartApiRmsNet(jwtToken);
+}
+
 /** Broker positions the desk does not own. Non-empty = never open a new trade. */
 async function strayBrokerPositions(jwtToken: string): Promise<string[]> {
   return reconcileBrokerPositions(null, await fetchSmartApiNetPositions(jwtToken)).strays;
@@ -1421,7 +1437,7 @@ async function autoCycleLocked(): Promise<void> {
     }
     lastScanAtMs = Date.now();
 
-    const capital = store.session.capital ?? (await fetchSmartApiRmsNet(tokens.jwtToken));
+    const capital = store.session.capital ?? (await fetchTradingCapital(tokens.jwtToken, store.session.mode));
     store.session.capital = capital;
     // Early live trades size against a slice of capital (liveGates.liveCapitalFraction).
     const sizingCapital =
@@ -1473,7 +1489,7 @@ async function armBot(
 
   try {
     const tokens = await ensureSmartApiSession(true);
-    const capital = await fetchSmartApiRmsNet(tokens.jwtToken);
+    const capital = await fetchTradingCapital(tokens.jwtToken, store.session.mode);
     store.session.capital = capital;
 
     const cb = evaluateCircuitBreakers(journal, capital, store.session.date);
@@ -1861,7 +1877,7 @@ async function startServer() {
 
     try {
       const tokens = await ensureSmartApiSession();
-      const capital = await fetchSmartApiRmsNet(tokens.jwtToken);
+      const capital = await fetchTradingCapital(tokens.jwtToken, store.session.mode);
       store.session.capital = capital;
 
       if (store.watchlist.some((w) => !w.token)) {
