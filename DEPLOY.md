@@ -14,7 +14,7 @@ Aapka laptop
 
 **Sirf Oracle hi kyun?** Bot ko teen cheezein chahiye: hamesha on rehna (5 second ka loop), disk jo reset na ho (`data/` mein open position aur journal), aur fixed IP (Angel One orders sirf registered static IP se leta hai). Render, Koyeb jaise free plans so jaate hain aur disk reset karte hain. Vercel/Netlify serverless hain. Oracle Always Free teeno free mein deta hai.
 
-Signup pe Oracle card maangta hai (sirf verification ke liye, Always Free mein charge nahi hota).
+Signup pe Oracle card maangta hai (sirf verification ke liye, Always Free mein charge nahi hota). Visa/Mastercard debit card chalega, RuPay nahi. **Card nahi hai?** PAPER ke liye VM ki zaroorat nahi: [Mac pe chalao](#card-nahi-hai-mac-pe-chalao-paper).
 
 ---
 
@@ -137,6 +137,56 @@ Dashboard se LIVE orders lag sakte hain. SSH tunnel ya Tailscale se sirf aap pah
 
 **Vercel/Netlify pe bot kyun nahi chal sakta?**
 Wo serverless hain. Function thodi der chalta hai aur band ho jaata hai, disk reset ho jaati hai, aur static IP nahi milta. Bot ko 24x7 loop chahiye.
+
+---
+
+## Card nahi hai? Mac pe chalao (PAPER)
+
+PAPER mode koi real order nahi bhejta, isliye static IP ki zaroorat nahi (Angel One sirf orders pe IP check karta hai). Jab tak 30 paper trades poore nahi hote, aapka Mac kaafi hai.
+
+**Ek baar setup:**
+
+1. Node 22 install karo: https://nodejs.org se LTS installer, ya `brew install node@22`.
+2. Terminal mein:
+
+   ```bash
+   git clone https://github.com/manojmehra9014/singletrade-intraday-discipline-desk.git ~/singletrade
+   cd ~/singletrade
+   npm install
+   cp .env.example .env
+   open -e .env
+   ```
+
+3. `.env` mein ye bharo:
+
+   ```
+   ANGEL_API_KEY=...
+   ANGEL_CLIENT_ID=...
+   ANGEL_PIN=...
+   ANGEL_TOTP_SECRET=...
+   AUTO_START=true
+   PAPER_CAPITAL=200000
+   ```
+
+   Keys free hain: smartapi.angelone.in pe app banao (API key), Client ID aur PIN aapka Angel One login hai, TOTP secret SmartAPI pe TOTP enable karne par milta hai (QR ke neeche wala text). `PAPER_CAPITAL` ki wajah se Angel account mein ₹0 ho tab bhi PAPER chalega.
+
+4. Build: `npm run build`
+
+**Roz (Mon–Fri), 09:15 se pehle:**
+
+```bash
+cd ~/singletrade && caffeinate -i npm start
+```
+
+Browser mein **http://localhost:3000** kholo. Bot 09:15 pe khud arm hota hai, din mein ek trade karta hai, 15:10 tak square-off. 15:30 ke baad Terminal mein `Ctrl+C` se band kar do.
+
+- `caffeinate -i` Mac ko sone nahi deta. **Lid khula rakho** aur charger lagao: lid band karne pe Mac phir bhi so jaata hai.
+- Kisi din Mac band raha to bot bas us din trade nahi karega. PAPER mein isse kuch nuksaan nahi.
+- Position open ho aur bot band ho jaye: usi din dobara start karo to bot position wahin se sambhal leta hai. Agle din start kiya to wo last LTP pe band hokar journal ho jaati hai.
+- `data/` folder mein journal aur state hai. Use delete mat karo.
+- Update: `git pull && npm install && npm run build`, market hours ke baad.
+
+**LIVE ke liye** fixed IP wala server chahiye (Oracle VM, ya koi VPS jo UPI leta ho; `deploy/setup.sh` kisi bhi Ubuntu server pe chalta hai). Ghar ka IP aksar badalta rehta hai, isliye Mac LIVE ke liye theek nahi, jab tak ISP se static IP na liya ho.
 
 ---
 
